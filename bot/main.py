@@ -397,7 +397,7 @@ ADHELP = """:spy: Commandes secretes :spy: (<id> = id du serveur, par défaut le
 **Joueurs** : $adaddwins @membre, $adblacklist <user_id>, $adunblacklist <user_id>
 **Serveur** : $adcreate, $adset, $adgetchannelid, $adquoifeur on|off, $advolaille <id>, $adjoinserver <id>
 **Bot** : $adsay <texte>, $adstatus <texte>, $adrestart / $adstop (redémarre), $adhelp
-**Tickets** (dans un salon ticket) : $fermer [raison] ; un message qui commence par // n'est pas transmis"""
+**Tickets** : $ticket <user_id> [contexte] (ouvre un ticket pour quelqu'un) ; dans un salon ticket : $fermer [raison], un message qui commence par // n'est pas transmis"""
 
 ###### FIN FONCTIONS #######
 
@@ -591,7 +591,7 @@ async def lien_serveur(ctx):
     return "\n".join(lignes)
 
 ###### TICKETS #######
-# /bug ouvre un salon « bug-<pseudo> » dans la catégorie Tickets du serveur support
+# /bug ouvre un salon « bug-<pseudo> » dans la catégorie support (CATEGORIE_TICKETS) du serveur support
 # (celui du salon BUG_CHANNEL). Si la personne est membre du serveur support, elle
 # est ajoutée au salon. Sinon, le bot relaie : MP de la personne -> salon, messages
 # des devs dans le salon -> MP (texte et pièces jointes). Un message qui commence
@@ -600,7 +600,8 @@ async def lien_serveur(ctx):
 BUG_CHANNEL = 1090643512220983346
 DEV_ROLE = 1090635527058898944
 SUPPORT_INVITE = "https://discord.gg/4M6596sjZa"
-CATEGORIE_TICKETS = "Tickets"
+CATEGORIE_TICKETS = 1090643278732468245  # catégorie support
+CATEGORIE_SECOURS = "Tickets"  # créée si la catégorie support est introuvable
 TAILLE_MAX = 10 * 1024 * 1024  # au-delà, la pièce jointe est transmise en lien
 
 def ticket_ouvert_de(user_id):
@@ -663,9 +664,11 @@ async def ouvrir_ticket(user):
     if role is not None:
         overwrites[role] = acces
 
-    categorie = discord.utils.get(support.categories, name=CATEGORIE_TICKETS)
+    categorie = support.get_channel(CATEGORIE_TICKETS)
+    if not isinstance(categorie, discord.CategoryChannel):
+        categorie = discord.utils.get(support.categories, name=CATEGORIE_SECOURS)
     if categorie is None:
-        categorie = await support.create_category(CATEGORIE_TICKETS, overwrites=overwrites, reason="Tickets de bug Botus")
+        categorie = await support.create_category(CATEGORIE_SECOURS, overwrites=overwrites, reason="Tickets de bug Botus")
     if membre is not None:
         overwrites[membre] = acces
 
@@ -1206,6 +1209,38 @@ async def on_message(message):
                     await message.channel.send(f"Impossible de créer une invitation pour {cible.name} : permission manquante.")
                 else:
                     await message.channel.send(f"Lien d'invitation pour le serveur {cible.name} (5 min) : {invite.url}")
+
+        elif cmd == '$ticket': # ouvre un ticket pour quelqu'un (ex. ancien signalement)
+            uid = arg_id()
+            user = None
+            if uid is not None:
+                try:
+                    user = bot.get_user(uid) or await bot.fetch_user(uid)
+                except discord.HTTPException:
+                    user = None
+            if user is None:
+                await usage("$ticket <id utilisateur> [contexte du signalement]")
+            else:
+                contexte = message.content.split(None, 2)[2].strip() if len(args) > 1 else ""
+                try:
+                    salon, nouveau, membre = await ouvrir_ticket(user)
+                except Exception as e:
+                    await message.channel.send(f"Impossible d'ouvrir le ticket : {e}")
+                    return
+                await envoyer(salon, f"**Ticket ouvert par {message.author.display_name} pour {user.name}** ({user.mention}, `{user.id}`)\n\n**SIGNALEMENT D'ORIGINE**\n{contexte or '(non précisé)'}", [])
+                etat = "membre du serveur support, ajouté au salon" if membre else "relais par MP"
+                if nouveau and not membre:
+                    try:
+                        await user.send(
+                            "🐞 Bonjour ! Tu avais signalé un bug sur Botus"
+                            + (f" : « {contexte} »" if contexte else "")
+                            + ".\nLes développeurs aimeraient en savoir plus : tu peux leur répondre directement ici, en message privé (texte et images)."
+                        )
+                        etat += ", MP envoyé"
+                    except discord.HTTPException:
+                        await salon.send(f"⚠️ Impossible d'envoyer un MP à {user.name} : ses messages privés sont fermés.")
+                        etat += ", **MP impossible**"
+                await message.channel.send(f"Ticket {'ouvert' if nouveau else 'déjà ouvert'} pour {user.name} : {salon.mention} ({etat})")
 
         elif cmd == '$adhelp': #envoie en DM les commandes admins
             await message.author.send(ADHELP)
