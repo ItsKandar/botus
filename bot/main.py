@@ -1,6 +1,8 @@
 # Il faut que je reorganise ce script (un jour)
 
+import asyncio
 import random
+import traceback
 import sqlite3
 import unicodedata
 import discord
@@ -94,6 +96,16 @@ def create_db():
 
     c.execute("CREATE TABLE IF NOT EXISTS blacklist (user_id INTEGER PRIMARY KEY)")
 
+    # Tickets de bug : relais = 1 si la personne n'est pas sur le serveur support (échange par MP)
+    c.execute("""CREATE TABLE IF NOT EXISTS tickets (
+        channel_id INTEGER PRIMARY KEY,
+        user_id INTEGER,
+        origin_guild_id INTEGER,
+        relais INTEGER DEFAULT 0,
+        ouvert INTEGER DEFAULT 1,
+        cree TEXT DEFAULT CURRENT_TIMESTAMP
+    )""")
+
     conn.commit()
 
 ###### FIN DB #######
@@ -181,22 +193,20 @@ async def add_user_server_win(user_id, guild_id):
 
 async def get_server_leaderboard(guild_id, bot):
     leaderboard = ""
-    c.execute("SELECT user_id, wins FROM user_server_wins WHERE server_id=? AND wins > 0 ORDER BY wins DESC", (guild_id,))
+    c.execute("SELECT user_id, wins FROM user_server_wins WHERE server_id=? AND wins > 0 ORDER BY wins DESC LIMIT ?", (guild_id, TOP))
     rows = c.fetchall()
     for i, row in enumerate(rows, 1):
-        user = await bot.fetch_user(row[0])
         wins = row[1]
-        leaderboard += f"**{i}.** {user.name} : {wins} victoire{'s' if wins > 1 else ''}\n"
+        leaderboard += f"**{i}.** {await nom_utilisateur(bot, row[0])} : {wins} victoire{'s' if wins > 1 else ''}\n"
     return leaderboard if leaderboard else "Aucune victoire enregistrée sur ce serveur!"
 
 async def get_global_leaderboard(bot):
     leaderboard = ""
-    c.execute("SELECT user_id, wins FROM users WHERE wins IS NOT NULL AND wins > 0 ORDER BY wins DESC")
+    c.execute("SELECT user_id, wins FROM users WHERE wins IS NOT NULL AND wins > 0 ORDER BY wins DESC LIMIT ?", (TOP,))
     rows = c.fetchall()
     for i, row in enumerate(rows, 1):
-        user = await bot.fetch_user(row[0])
         wins = row[1]
-        leaderboard += f"**{i}.** {user.name} : {wins} victoire{'s' if wins > 1 else ''}\n"
+        leaderboard += f"**{i}.** {await nom_utilisateur(bot, row[0])} : {wins} victoire{'s' if wins > 1 else ''}\n"
     return leaderboard if leaderboard else "Aucune victoire enregistrée pour l'instant!"
 
 
@@ -218,9 +228,8 @@ async def get_users(bot):
     rows = c.fetchall()
     users = []
     for row in rows:
-        user_id = row[0]
-        user = await bot.fetch_user(user_id)
-        users.append((user_id, user.name))
+        user = bot.get_user(row[0])
+        users.append((row[0], user.name if user else "?"))
     return users
 
 
@@ -230,9 +239,8 @@ async def get_servers(bot):
     rows = c.fetchall()
     servers = []
     for row in rows:
-        guild_id = row[0]
-        guild = await bot.fetch_guild(guild_id)
-        servers.append((guild_id, guild.name))
+        guild = bot.get_guild(row[0])
+        servers.append((row[0], guild.name if guild else "(Botus n'y est plus)"))
     return servers
 
 # Récupère le préfixe du serveur
@@ -263,13 +271,11 @@ async def get_channel_id(guild_id):
 async def get_mot(guild_id) -> str:
     c.execute("SELECT mot FROM servers WHERE server_id=?", (guild_id,))
     row = c.fetchone()
-    if row is None:
-        mot = await new_word(guild_id)
-        c.execute("INSERT INTO servers (server_id, mot) VALUES (?, ?)", (guild_id, mot))
-        conn.commit()
-    else:
-        mot = str(row[0])
-    return mot
+    if row is None or row[0] is None:
+        # Pas encore de partie sur ce serveur (avant, le mot devenait "none") :
+        # new_word crée la ligne (via add_partie) et tire un mot.
+        return await new_word(guild_id)
+    return str(row[0])
 
 async def add_mot(guild_id, mot):
     c.execute("UPDATE servers SET mot=? WHERE server_id=?", (mot, guild_id))
@@ -355,6 +361,44 @@ async def get_word_length(guild_id):
     row = c.fetchone()
     return (row[0] or 0) if row else 0
 
+# Crée la ligne du serveur si besoin (sinon les UPDATE ne font rien)
+async def ensure_server(guild_id):
+    c.execute("INSERT OR IGNORE INTO servers (server_id) VALUES (?)", (guild_id,))
+    conn.commit()
+
+# Nom d'un utilisateur, depuis le cache si possible
+async def nom_utilisateur(bot, user_id):
+    user = bot.get_user(user_id)
+    if user is None:
+        try:
+            user = await bot.fetch_user(user_id)
+        except discord.HTTPException:
+            return f"Utilisateur {user_id}"
+    return user.name
+
+# Discord limite un message à 2000 caractères : on découpe aux retours à la ligne
+async def send_long(channel, text):
+    text = str(text)
+    while len(text) > 2000:
+        cut = text.rfind("\n", 0, 2000)
+        if cut <= 0:
+            cut = 2000
+        await channel.send(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        await channel.send(text)
+
+TOP = 10  # lignes affichées par classement
+
+ADHELP = """:spy: Commandes secretes :spy: (<id> = id du serveur, par défaut le serveur courant)
+
+**Stats** : $adstats, $adcountusers, $adcountservers, $adcountgames, $advotes, $adgetusers, $adgetservers
+**Partie** : $admot <id>, $adwin <id>, $adlose <id>, $adreset <id> (essais à 6), $adviewtries <id>, $adviewguessed <id>, $adresetguessed <id>, $adletters <id>, $adresetletters <id> (répare le mot à trouver)
+**Joueurs** : $adaddwins @membre, $adblacklist <user_id>, $adunblacklist <user_id>
+**Serveur** : $adcreate, $adset, $adgetchannelid, $adquoifeur on|off, $advolaille <id>, $adjoinserver <id>
+**Bot** : $adsay <texte>, $adstatus <texte>, $adrestart / $adstop (redémarre), $adhelp
+**Tickets** (dans un salon ticket) : $fermer [raison] ; un message qui commence par // n'est pas transmis"""
+
 ###### FIN FONCTIONS #######
 
 intents = discord.Intents.default()
@@ -385,12 +429,15 @@ async def new_word(guild_id, override_length=None):
 
 bot = commands.Bot(command_prefix="$", intents=intents, help_command=None)
 
-@bot.tree.interaction_check
+# (Utilisé avant comme décorateur, ce qui ne branchait rien : la blacklist
+# ne s'appliquait pas aux slash commands.)
 async def global_interaction_check(interaction: discord.Interaction) -> bool:
     if interaction.user.id in blacklisted_users:
         await interaction.response.send_message("Vous êtes banni de Botus.", ephemeral=True)
         return False
     return True
+
+bot.tree.interaction_check = global_interaction_check
 
 async def get_bot():
     return bot
@@ -420,6 +467,7 @@ async def ping(ctx):
     await ctx.response.send_message(f"Pong! Latence: {latency}ms")
 
 @bot.tree.command(name='start', description='Démarre une partie (optionnel : choisir le nombre de lettres)')
+@app_commands.guild_only()
 async def start(ctx, nb_lettres: int | None = None):
     if nb_lettres is not None and (nb_lettres < 2 or nb_lettres > 20):
         await ctx.response.send_message("Nombre de lettres invalide! (entre 2 et 20)", ephemeral=True)
@@ -433,6 +481,7 @@ async def start(ctx, nb_lettres: int | None = None):
         await ctx.response.send_message(f"Channel incorrect!, le channel defini est <#{await get_channel_id(ctx.guild.id)}>", ephemeral=True)
 
 @bot.tree.command(name='fin', description='Termine une partie')
+@app_commands.guild_only()
 async def fin(ctx):
     if await get_channel_id(ctx.guild.id) is None:
         await ctx.response.send_message("Veuillez définir un channel avec la commande `set`")
@@ -447,6 +496,7 @@ async def fin(ctx):
 @bot.tree.command(name='quoifeur', description='Active/Désactive le quoifeur')
 @app_commands.checks.has_permissions(administrator=True)
 @discord.app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def quoifeur(ctx, arg: str):
     valid_args = {'on': 1, 'off': 0}
     if arg not in valid_args:
@@ -454,6 +504,7 @@ async def quoifeur(ctx, arg: str):
         return
     quoifeur = valid_args[arg]
     guild_id = ctx.guild.id
+    await ensure_server(guild_id)
     c.execute("UPDATE servers SET quoifeur=? WHERE server_id=?", (quoifeur, guild_id))
     conn.commit()
     await ctx.response.send_message(f"Quoifeur {'activé' if quoifeur else 'désactivé'}!")
@@ -461,11 +512,13 @@ async def quoifeur(ctx, arg: str):
 @bot.tree.command(name='longueur', description='Définit la longueur des mots (0 = aléatoire)')
 @app_commands.checks.has_permissions(administrator=True)
 @discord.app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def longueur(ctx, taille: int):
     if taille < 0 or taille > 20:
         await ctx.response.send_message('Taille invalide! (0-20, 0 = aléatoire)', ephemeral=True)
         return
     guild_id = ctx.guild.id
+    await ensure_server(guild_id)
     c.execute("UPDATE servers SET word_length=? WHERE server_id=?", (taille, guild_id))
     conn.commit()
     if taille == 0:
@@ -476,9 +529,11 @@ async def longueur(ctx, taille: int):
 @bot.tree.command(name='set', description='Définit le channel de jeu')
 @app_commands.checks.has_permissions(administrator=True)
 @discord.app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def set(ctx, channel: discord.TextChannel):
     guild_id = ctx.guild.id
     channel_id = channel.id
+    await ensure_server(guild_id)
     c.execute("UPDATE servers SET channel_id=? WHERE server_id=?", (channel_id, guild_id))
     conn.commit()
     await ctx.response.send_message(f"Channel de jeu mis à jour: {channel}")
@@ -486,18 +541,28 @@ async def set(ctx, channel: discord.TextChannel):
 @bot.tree.command(name='create', description='Crée le channel de jeu')
 @app_commands.checks.has_permissions(administrator=True)
 @discord.app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def create(ctx):
     guild = ctx.guild
     existing_channel = discord.utils.get(guild.channels, name=CHANNEL_NAME)
     if not existing_channel:
         print(f'Creation du channel {CHANNEL_NAME}')
-        await guild.create_text_channel(CHANNEL_NAME)
+        try:
+            channel = await guild.create_text_channel(CHANNEL_NAME)
+        except discord.Forbidden:
+            await ctx.response.send_message("Je n'ai pas la permission de créer un salon.", ephemeral=True)
+            return
+        await ensure_server(guild.id)
+        c.execute("UPDATE servers SET channel_id=? WHERE server_id=?", (channel.id, guild.id))
+        conn.commit()
+        await ctx.response.send_message(f"Salon {channel.mention} créé et défini comme salon de jeu!")
     else:
         await ctx.response.send_message('Le channel existe déjà!', ephemeral=True)
         
 @bot.tree.command(name="setmot", description="Impose le mot à deviner (hors classement)")
 @app_commands.checks.has_permissions(administrator=True)
 @discord.app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
 async def setmot(ctx, mot: str):
     if len(mot) < 2 or len(mot) > 20 or not mot.isalpha():
         await ctx.response.send_message("Mot invalide! Le mot doit avoir entre 2 et 20 lettres (lettres uniquement).", ephemeral=True)
@@ -510,17 +575,229 @@ async def setmot(ctx, mot: str):
     await ctx.channel.send(await game_status(guild_id))
     await ctx.response.send_message(f"Le mot a été défini sur '{mot.upper()}' ! (cette partie ne compte pas dans le classement)", ephemeral=True)
 
-@bot.tree.command(name='bug', description='Signale un bug')
-async def bug(ctx, message: str):
-    await bot.get_channel(1090643512220983346).send("**<@&1090635527058898944>\nBUG REPORT DE " + str(ctx.user.display_name) + "**\n\n**LIEN DU REPORT**\n" + "a debug" + "\n\n**MESSAGE**\n" + message)
-    await ctx.response.send_message('Le bug a été signalé, merci!', ephemeral=True)
+async def lien_serveur(ctx):
+    """Serveur et salon du signalement, avec une invitation pour que les devs puissent y aller."""
+    if ctx.guild is None:
+        return "Message privé (pas de serveur)"
+    lignes = [f"{ctx.guild.name} (`{ctx.guild.id}`)"]
+    if ctx.channel is not None:
+        lignes.append(f"Salon : https://discord.com/channels/{ctx.guild.id}/{ctx.channel.id}")
+    try:
+        # 7 jours, pour laisser le temps aux devs de regarder
+        invite = await ctx.channel.create_invite(max_age=7 * 24 * 3600, unique=False, reason="Signalement de bug Botus")
+        lignes.append(f"Invitation (7 jours) : {invite.url}")
+    except (discord.HTTPException, AttributeError):
+        lignes.append("Invitation impossible (permission manquante)")
+    return "\n".join(lignes)
+
+###### TICKETS #######
+# /bug ouvre un salon « bug-<pseudo> » dans la catégorie Tickets du serveur support
+# (celui du salon BUG_CHANNEL). Si la personne est membre du serveur support, elle
+# est ajoutée au salon. Sinon, le bot relaie : MP de la personne -> salon, messages
+# des devs dans le salon -> MP (texte et pièces jointes). Un message qui commence
+# par // reste entre devs. « $fermer [raison] » dans le salon ferme le ticket.
+
+BUG_CHANNEL = 1090643512220983346
+DEV_ROLE = 1090635527058898944
+SUPPORT_INVITE = "https://discord.gg/4M6596sjZa"
+CATEGORIE_TICKETS = "Tickets"
+TAILLE_MAX = 10 * 1024 * 1024  # au-delà, la pièce jointe est transmise en lien
+
+def ticket_ouvert_de(user_id):
+    """(channel_id, relais) du ticket ouvert le plus récent de la personne, ou None."""
+    return c.execute("SELECT channel_id, relais FROM tickets WHERE user_id=? AND ouvert=1 ORDER BY cree DESC, rowid DESC LIMIT 1", (user_id,)).fetchone()
+
+def ticket_du_salon(channel_id):
+    """(user_id, relais) si le salon est un ticket ouvert, sinon None."""
+    return c.execute("SELECT user_id, relais FROM tickets WHERE channel_id=? AND ouvert=1", (channel_id,)).fetchone()
+
+def peut_gerer_ticket(member):
+    return member.id in DEV_ID or any(r.id == DEV_ROLE for r in getattr(member, "roles", []))
+
+async def pieces_jointes(attachments):
+    """Fichiers à renvoyer tels quels, et liens pour ceux trop gros ou illisibles."""
+    files, liens = [], []
+    for a in attachments:
+        if a.size <= TAILLE_MAX:
+            try:
+                files.append(await a.to_file())
+                continue
+            except discord.HTTPException:
+                pass
+        liens.append(a.url)
+    return files, liens
+
+async def envoyer(dest, texte, files):
+    """Texte (découpé si besoin) puis pièces jointes, à un salon ou un utilisateur."""
+    if files and len(texte) <= 2000:
+        await dest.send(texte, files=files)
+        return
+    await send_long(dest, texte)
+    if files:
+        await dest.send(files=files)
+
+async def ouvrir_ticket(user):
+    """Renvoie (salon, nouveau, membre_du_support)."""
+    support = bot.get_channel(BUG_CHANNEL).guild
+
+    existant = ticket_ouvert_de(user.id)
+    if existant is not None:
+        salon = support.get_channel(existant[0])
+        if salon is not None:
+            return salon, False, existant[1] == 0
+        # salon supprimé à la main : on considère le ticket fermé
+        c.execute("UPDATE tickets SET ouvert=0 WHERE channel_id=?", (existant[0],))
+        conn.commit()
+
+    try:
+        membre = support.get_member(user.id) or await support.fetch_member(user.id)
+    except discord.NotFound:
+        membre = None
+
+    acces = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
+    overwrites = {
+        support.default_role: discord.PermissionOverwrite(view_channel=False),
+        support.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True, manage_channels=True, manage_permissions=True),
+    }
+    role = support.get_role(DEV_ROLE)
+    if role is not None:
+        overwrites[role] = acces
+
+    categorie = discord.utils.get(support.categories, name=CATEGORIE_TICKETS)
+    if categorie is None:
+        categorie = await support.create_category(CATEGORIE_TICKETS, overwrites=overwrites, reason="Tickets de bug Botus")
+    if membre is not None:
+        overwrites[membre] = acces
+
+    salon = await support.create_text_channel(
+        f"bug-{user.name}"[:100],
+        category=categorie,
+        overwrites=overwrites,
+        topic=f"Ticket de {user.name} ({user.id}) — " + ("membre du serveur" if membre else "relais par MP : vos messages lui sont transmis, sauf ceux qui commencent par //") + ". $fermer [raison] pour fermer.",
+        reason=f"Signalement de bug de {user.name}",
+    )
+    c.execute("INSERT INTO tickets (channel_id, user_id, origin_guild_id, relais) VALUES (?, ?, ?, ?)", (salon.id, user.id, None, 0 if membre else 1))
+    conn.commit()
+    return salon, True, membre is not None
+
+@bot.tree.command(name='bug', description='Signale un bug (ouvre un ticket avec les développeurs)')
+@app_commands.describe(message="Description du bug", capture="Capture d'écran (optionnel)")
+async def bug(ctx, message: str, capture: discord.Attachment | None = None):
+    await ctx.response.defer(ephemeral=True)
+    serveur = await lien_serveur(ctx)
+    entete = f"**BUG REPORT DE {ctx.user.display_name}** ({ctx.user.mention}, `{ctx.user.id}`)\n\n**SERVEUR**\n{serveur}\n\n**MESSAGE**\n{message}"
+    files, liens = await pieces_jointes([capture] if capture else [])
+    if liens:
+        entete += "\n" + "\n".join(liens)
+
+    try:
+        salon, nouveau, membre = await ouvrir_ticket(ctx.user)
+    except Exception as e:
+        # Repli : l'ancien signalement dans le salon des bugs
+        traceback.print_exception(e)
+        await envoyer(bot.get_channel(BUG_CHANNEL), f"<@&{DEV_ROLE}>\n{entete}\n\n(ticket impossible à créer : {e})", files)
+        await ctx.followup.send('Le bug a été signalé, merci!', ephemeral=True)
+        return
+
+    if nouveau:
+        await envoyer(salon, f"<@&{DEV_ROLE}>\n{entete}", files)
+        await bot.get_channel(BUG_CHANNEL).send(f"Nouveau ticket de **{ctx.user.display_name}** : {salon.mention}")
+    else:
+        await envoyer(salon, f"**Nouveau signalement dans ce ticket**\n{entete}", files)
+
+    if membre:
+        await ctx.followup.send(f"Le bug a été signalé, merci! Suis la discussion avec les développeurs ici : {salon.mention}", ephemeral=True)
+        return
+
+    if nouveau:
+        try:
+            await ctx.user.send(
+                "🐞 **Ton signalement de bug a bien été reçu !**\n"
+                "Les développeurs de Botus vont te répondre ici, en message privé. "
+                "Tu peux leur écrire directement dans cette conversation (texte et images)."
+            )
+        except discord.HTTPException:
+            await salon.send(f"⚠️ Impossible d'envoyer un MP à {ctx.user.name} : ses messages privés sont fermés.")
+            await ctx.followup.send(
+                "Le bug a été signalé, merci! Mais je ne peux pas t'envoyer de message privé : "
+                f"ouvre tes MP pour que les développeurs puissent te répondre, ou rejoins le serveur support : {SUPPORT_INVITE}",
+                ephemeral=True,
+            )
+            return
+    await ctx.followup.send("Le bug a été signalé, merci! Les développeurs vont te répondre en message privé : tu peux leur écrire directement là-bas.", ephemeral=True)
+
+async def fermer_ticket(salon, user_id, par, raison):
+    c.execute("UPDATE tickets SET ouvert=0 WHERE channel_id=?", (salon.id,))
+    conn.commit()
+    try:
+        user = bot.get_user(user_id) or await bot.fetch_user(user_id)
+        await user.send(f"✅ Ton ticket Botus a été fermé par {par.display_name}." + (f"\nRaison : {raison}" if raison else "") + "\nSi le problème revient, refais `/bug`.")
+        prevenu = ""
+    except discord.HTTPException:
+        prevenu = " (MP impossible)"
+    await salon.send(f"🔒 Ticket fermé par {par.mention}{prevenu}. L'historique reste ici.")
+    # On garde le salon (historique) mais la personne n'y a plus accès
+    for cible in list(salon.overwrites):
+        if getattr(cible, "id", None) == user_id:
+            await salon.set_permissions(cible, overwrite=None)
+    if not salon.name.startswith("fermé-"):
+        await salon.edit(name=f"fermé-{salon.name}"[:100])
+
+async def gerer_ticket(message):
+    """Relais et commandes des tickets. Renvoie True si le message est traité."""
+    if message.author.bot:
+        return False
+
+    # MP de la personne -> son salon ticket
+    if message.guild is None:
+        if message.content.startswith('$'):
+            return False
+        t = ticket_ouvert_de(message.author.id)
+        salon = bot.get_channel(t[0]) if t else None
+        if salon is None:
+            return False
+        files, liens = await pieces_jointes(message.attachments)
+        texte = f"**{message.author.display_name}** (MP) : {message.content}" + "".join("\n" + l for l in liens)
+        try:
+            await envoyer(salon, texte, files)
+            await message.add_reaction('✅')
+        except discord.HTTPException:
+            await message.add_reaction('⚠️')
+        return True
+
+    # Message dans un salon ticket
+    t = ticket_du_salon(message.channel.id)
+    if t is None:
+        return False
+    user_id, relais = t
+    mots = message.content.split()
+    if mots[:1] == ['$fermer']:
+        if peut_gerer_ticket(message.author):
+            await fermer_ticket(message.channel, user_id, message.author, message.content[len('$fermer'):].strip())
+        return True
+    if not relais or message.content.startswith(('$', '//')):
+        return False
+    files, liens = await pieces_jointes(message.attachments)
+    texte = f"**{message.author.display_name}** (support Botus) : {message.content}" + "".join("\n" + l for l in liens)
+    try:
+        user = bot.get_user(user_id) or await bot.fetch_user(user_id)
+        await envoyer(user, texte, files)
+        await message.add_reaction('✅')
+    except discord.HTTPException:
+        await message.add_reaction('⚠️')
+        await message.channel.send("⚠️ Message non transmis : la personne a fermé ses MP (ou bloqué Botus).")
+    return True
+
+###### FIN TICKETS #######
 
 @bot.tree.command(name='suggest', description='Suggère une nouvelle fonctionnalité')
+@app_commands.guild_only()
 async def suggest(ctx, message: str):
     await bot.get_channel(1090643533922304041).send("**<@&1090635527058898944>\nSUGGESTION DE " + str(ctx.user.display_name) + " DANS LE SERVEUR **__" + ctx.guild.name + "__\n\n**MESSAGE**\n" + message)
     await ctx.response.send_message('La suggestion a été envoyée, merci!', ephemeral=True)
 
 @bot.tree.command(name='mot', description='Affiche le mot en cours')
+@app_commands.guild_only()
 async def mot(ctx):
     if await get_channel_id(ctx.guild.id) is None:
         await ctx.response.send_message("Veuillez définir un channel avec la commande `set`", ephemeral=True)
@@ -535,6 +812,7 @@ async def bobo(ctx):
     await ctx.response.send_message('Botus!', ephemeral=True)
 
 @bot.tree.command(name='stats', description='Affiche vos statistiques')
+@app_commands.guild_only()
 async def stats(ctx):
     if await get_channel_id(ctx.guild.id) is None:
         await ctx.response.send_message("Veuillez définir un channel avec la commande `set`", ephemeral=True)
@@ -549,6 +827,7 @@ async def stats(ctx):
         await ctx.response.send_message("Channel incorrect!", ephemeral=True)
 
 @bot.tree.command(name='classement', description='Affiche le classement du serveur')
+@app_commands.guild_only()
 async def classement(ctx):
     if await get_channel_id(ctx.guild.id) is None:
         await ctx.response.send_message("Veuillez définir un channel avec la commande `set`", ephemeral=True)
@@ -560,20 +839,23 @@ async def classement(ctx):
         await ctx.response.send_message("Channel incorrect!", ephemeral=True)
 
 @bot.tree.command(name='global', description='Affiche le classement global tous serveurs confondus')
+@app_commands.guild_only()
 async def global_classement(ctx):
     if await get_channel_id(ctx.guild.id) is None:
         await ctx.response.send_message("Veuillez définir un channel avec la commande `set`", ephemeral=True)
     elif await get_channel_id(ctx.guild.id) == ctx.channel.id:
         c.execute("SELECT server_id, server_wins FROM servers WHERE server_wins > 0 ORDER BY server_wins DESC")
-        server_rows = c.fetchall()
         servers_section = ""
-        for row in server_rows:
-            try:
-                guild = await bot.fetch_guild(row[0])
-                wins = row[1]
-                servers_section += f"**{guild.name}** — {wins} victoire{'s' if wins > 1 else ''}\n"
-            except Exception:
-                pass
+        nb = 0
+        for row in c.fetchall():
+            guild = bot.get_guild(row[0])
+            if guild is None:  # Botus n'y est plus
+                continue
+            wins = row[1]
+            servers_section += f"**{guild.name}** — {wins} victoire{'s' if wins > 1 else ''}\n"
+            nb += 1
+            if nb >= TOP:
+                break
         players_section = await get_global_leaderboard(bot)
         msg = "**CLASSEMENT GLOBAL**\n\n"
         if servers_section:
@@ -590,7 +872,8 @@ async def support(ctx):
 @bot.tree.command(name='help', description='Affiche la liste des commandes')
 async def help(ctx):
 
-    is_admin = ctx.user.guild_permissions.administrator
+    perms = getattr(ctx.user, "guild_permissions", None)  # absent en message privé
+    is_admin = bool(perms and perms.administrator)
 
     embed = discord.Embed(title="Liste des commandes !", color=discord.Color.blue())
 
@@ -614,14 +897,47 @@ class MessageConverter(commands.Converter):
 @bot.event
 async def on_guild_join(guild):
     channel = bot.get_channel(1093581382581751888)
-    await channel.send(f"Botus a rejoint le serveur {guild.name} ({guild.id}), contenant {guild.member_count} membres. Lien : https://discord.gg/{guild.invite.code}")
+    # (guild.invite n'existe pas : avant, ce message ne partait jamais)
+    lien = "pas d'invitation (permission manquante)"
+    salon = next((ch for ch in guild.text_channels if ch.permissions_for(guild.me).create_instant_invite), None)
+    if salon is not None:
+        try:
+            lien = (await salon.create_invite(max_age=7 * 24 * 3600, unique=False, reason="Arrivée de Botus")).url
+        except discord.HTTPException:
+            pass
+    await channel.send(f"Botus a rejoint le serveur {guild.name} ({guild.id}), contenant {guild.member_count} membres. Lien : {lien}")
 
 @bot.event
 async def on_command_error(ctx, error):
     # send message to 1092509916238979182
     if not isinstance(error, commands.CommandNotFound):
-        await bot.get_channel(1092509916238979182).send(f"Une erreur est survenue : {error} dans le serveur {ctx.guild.name} (id : {ctx.guild.id}) dans le channel #{ctx.channel.name} (id : {ctx.channel.id})")
+        ou = f"le serveur {ctx.guild.name} (id : {ctx.guild.id}) dans le channel #{ctx.channel.name} (id : {ctx.channel.id})" if ctx.guild else "un message privé"
+        await bot.get_channel(1092509916238979182).send(f"Une erreur est survenue : {error} dans {ou}")
         raise error
+
+# Erreurs des slash commands (avant : « L'application ne répond pas » sans explication)
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.MissingPermissions):
+        msg = "Tu n'as pas la permission d'utiliser cette commande."
+    elif isinstance(error, app_commands.NoPrivateMessage):
+        msg = "Cette commande ne marche que sur un serveur."
+    else:
+        msg = "Une erreur est survenue, elle a été signalée aux développeurs."
+        ou = f"le serveur {interaction.guild.name} (id : {interaction.guild.id})" if interaction.guild else "un message privé"
+        nom = interaction.command.name if interaction.command else "?"
+        try:
+            await bot.get_channel(1092509916238979182).send(f"Une erreur est survenue : {error} (commande /{nom}) dans {ou}")
+        except Exception:
+            pass
+        traceback.print_exception(error)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except discord.HTTPException:
+        pass
 
 # Regarde si la commande existe
 
@@ -637,12 +953,16 @@ async def on_message(message):
     if message.author.id in blacklisted_users:
         return
 
+    # Tickets de bug (relais MP <-> salon, $fermer)
+    if await gerer_ticket(message):
+        return
+
     if bot.user in message.mentions:
         latency = round(bot.latency * 1000)
         await message.channel.send(f"Pong! Latence: {latency}ms")
 
     # Faites pas attention
-    if await get_quoifeur(message.guild.id) == 1:
+    if message.guild is not None and await get_quoifeur(message.guild.id) == 1:
         if 'quoi' in message.content.lower() or 'cwa' in message.content.lower() or 'kwa' in message.content.lower() or 'qwa' in message.content.lower() or 'koi' in message.content.lower() or 'koa' in message.content.lower() or 'quouwa' in message.content.lower() or 'quoua' in message.content.lower():
             roll = random.randint(0, 1000)
             if roll <= 69:
@@ -668,170 +988,231 @@ async def on_message(message):
 
     await bot.process_commands(message)
     if message.author.id in DEV_ID: #admin commands :)
+        # Le premier mot est la commande, le reste les arguments.
+        # (Avant : comparaisons de tranches de longueur fausse, $adreset qui se
+        # déclenchait aussi sur $adresetguessed, etc.)
+        mots = message.content.split()
+        cmd = mots[0] if mots else ""
+        args = mots[1:]
+        guild = message.guild
 
-        if message.content == '$adcountusers': #compte le nombre d'utilisateurs
-            nb_users = str(c.execute('SELECT COUNT(*) FROM users').fetchone()).replace("(", "").replace(")", "").replace(",", "")
+        def arg_id(i=0):
+            return int(args[i]) if len(args) > i and args[i].isdigit() else None
+
+        async def usage(texte):
+            await message.channel.send(f"Usage : `{texte}`")
+
+        async def serveur_vise(nom_cmd):
+            # id du serveur en argument, sinon le serveur courant
+            gid = arg_id()
+            if gid is None and guild is not None:
+                gid = guild.id
+            if gid is None:
+                await usage(f"{nom_cmd} <id du serveur>")
+            return gid
+
+        if cmd == '$adcountusers': #compte le nombre d'utilisateurs
+            nb_users = c.execute('SELECT COUNT(*) FROM users').fetchone()[0]
             await message.channel.send(f"Nombre d'utilisateurs : {nb_users}")
 
-        if message.content == '$adcountservers': #compte le nombre de serveurs
+        elif cmd == '$adcountservers': #compte le nombre de serveurs
             await message.channel.send(f"Nombre de serveurs : {len(bot.guilds)}")
 
-        if message.content == '$adcountgames': #compte le nombre de parties
-            await message.channel.send(f"Nombre de parties : {c.execute('SELECT COUNT(*) FROM parties').fetchone()}")
+        elif cmd == '$adcountgames': #compte le nombre de parties
+            nb = c.execute('SELECT COALESCE(SUM(parties), 0) FROM servers').fetchone()[0]
+            await message.channel.send(f"Nombre de parties : {nb}")
 
-        if message.content == '$advotes': # recupere les votes en appelant https://discordbotlist.com/api/v1/bots/1086344574689095741/upvotes
-            await message.channel.send(f"Nombre de votes sur dbl : {len(requests.get('https://discordbotlist.com/api/v1/bots/1086344574689095741/upvotes').json())}")
-        
-        if message.content == '$adstats': # affiche le nombre de serveurs et d'utilisateurs
-            await message.channel.send(f"Nombre de serveurs : {len(bot.guilds)}\nNombre d'utilisateurs : {len(bot.users)}\nNombres de parties totales : {c.execute('SELECT COUNT(*) FROM games').fetchone()[0]}")
+        elif cmd == '$advotes': # votes sur discordbotlist
+            try:
+                r = await asyncio.to_thread(requests.get, 'https://discordbotlist.com/api/v1/bots/1086344574689095741/upvotes', timeout=10)
+                await message.channel.send(f"Nombre de votes sur dbl : {len(r.json())}")
+            except Exception as e:
+                await message.channel.send(f"Impossible de lire les votes : {e}")
 
-        if message.content == '$adcreate': #crée un channel #botus si il n'yen a pas encore
-            guild_id = message.guild.id
-            channel_id = await get_channel_id(guild_id)
-            if channel_id is None:
+        elif cmd == '$adstats': # affiche le nombre de serveurs et d'utilisateurs
+            nb = c.execute('SELECT COALESCE(SUM(parties), 0) FROM servers').fetchone()[0]
+            await message.channel.send(f"Nombre de serveurs : {len(bot.guilds)}\nNombre d'utilisateurs : {len(bot.users)}\nNombres de parties totales : {nb}")
+
+        elif cmd == '$adcreate': #crée un channel #botus si il n'yen a pas encore
+            if guild is None:
+                await message.channel.send("À utiliser sur un serveur.")
+            elif await get_channel_id(guild.id) is None:
                 await message.channel.send('Création du channel en cours...')
-                channel = await message.guild.create_text_channel(CHANNEL_NAME)
+                channel = await guild.create_text_channel(CHANNEL_NAME)
                 await channel.send('Channel créé!')
-                c.execute("INSERT INTO servers VALUES (?, ?)", (guild_id, channel.id))
+                c.execute("UPDATE servers SET channel_id=? WHERE server_id=?", (channel.id, guild.id))
                 conn.commit()
             else:
                 await message.channel.send('Le channel existe déjà!')
 
-        if message.content == '$adset': #set le channel #botus
-            guild_id = message.guild.id
-            channel_id = message.channel.id
-            c.execute("UPDATE servers SET channel_id=? WHERE server_id=?", (channel_id, guild_id))
-            conn.commit()
-            await message.channel.send('Channel défini!')
+        elif cmd == '$adset': #set le channel #botus
+            if guild is None:
+                await message.channel.send("À utiliser sur un serveur.")
+            else:
+                await ensure_server(guild.id)
+                c.execute("UPDATE servers SET channel_id=? WHERE server_id=?", (message.channel.id, guild.id))
+                conn.commit()
+                await message.channel.send('Channel défini!')
 
-        if message.content == '$adrestart': #restart bot
-            await message.channel.send('Redemarrage en cours...')
+        elif cmd in ('$adrestart', '$adstop'):
+            # Dans Kubernetes, le conteneur est relancé dès que le bot s'arrête :
+            # les deux commandes redémarrent donc le bot. (bot.start après bot.close
+            # ne marchait pas.) Arrêt durable : kubectl scale --replicas=0.
+            await message.channel.send('Redémarrage en cours...')
             await bot.close()
-            await bot.start(TOKEN)
 
-        if message.content == '$adstop':
-            await message.channel.send('Arret en cours...')
-            await bot.close()
+        elif cmd == "$adgetchannelid":
+            if guild is None:
+                await message.channel.send("À utiliser sur un serveur.")
+            else:
+                await message.channel.send(str(await get_channel_id(guild.id)))
 
-        if message.content == "$adgetchannelid":
-            await message.channel.send(await get_channel_id(message.guild.id))
-        
-        if message.content == '$adquoifeur on':
-            quoifeur = 1
-            guild_id = message.guild.id
-            c.execute("UPDATE servers SET quoifeur=? WHERE server_id=?", (quoifeur, guild_id))
-            conn.commit()
-            await message.channel.send('Quoifeur activé!')
+        elif cmd == '$adquoifeur' and args[:1] in (['on'], ['off']):
+            if guild is None:
+                await message.channel.send("À utiliser sur un serveur.")
+            else:
+                quoifeur = 1 if args[0] == 'on' else 0
+                await ensure_server(guild.id)
+                c.execute("UPDATE servers SET quoifeur=? WHERE server_id=?", (quoifeur, guild.id))
+                conn.commit()
+                await message.channel.send(f"Quoifeur {'activé' if quoifeur else 'désactivé'}!")
 
-        if message.content == '$adquoifeur off':
-            quoifeur = 0
-            guild_id = message.guild.id
-            c.execute("UPDATE servers SET quoifeur=? WHERE server_id=?", (quoifeur, guild_id))
-            conn.commit()
-            await message.channel.send('Quoifeur désactivé!')
+        elif cmd == '$adsay':
+            texte = message.content[len(cmd):].strip()
+            if texte:
+                await message.channel.send(texte)
+            if guild is not None:
+                await message.delete()
 
-        if message.content[:6] == '$adsay':
-            await message.channel.send(message.content[7:])
-            await message.delete()
-
-        if message.content[:9] == '$adstatus':
-            await bot.change_presence(activity=discord.Game(name=message.content[10:]))
+        elif cmd == '$adstatus':
+            await bot.change_presence(activity=discord.Game(name=message.content[len(cmd):].strip()))
             await message.channel.send('Status changé!')
 
-        if message.content[:10] == '$adaddwins': #ajoute des victoires
-            user_id = message.mentions[0].id
-            await add_win(user_id)
-            await message.channel.send('1 victoire ajoutée a ' + message.mentions[0].name + '!')
-        
-        if message.content[:6] == '$admot': #montre le mot
-            guild_id = message.content[7:]
-            word = await get_mot(guild_id)
-            await message.author.send('Le mot est : ' + word.upper() + ' !')
-            await message.channel.send('Le mot a été envoyé en DM!')
+        elif cmd == '$adaddwins': #ajoute une victoire
+            if not message.mentions:
+                await usage("$adaddwins @membre")
+            else:
+                await add_win(message.mentions[0].id)
+                await message.channel.send('1 victoire ajoutée a ' + message.mentions[0].name + '!')
 
-        if message.content[6:] == '$adwin': #gagne la partie
-            guild_id=message.content[7:]
-            word= await get_mot(guild_id)
-            await message.channel.send('Bravo, vous avez trouvé! Le mot etait bien "' + word.upper() + '" !')
-            await new_word(guild_id)
-            await message.channel.send('Nouveau mot (' + str(len(word)) + ' lettres) : \n' + await game_status(guild_id))
+        elif cmd == '$admot': #montre le mot
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                word = await get_mot(gid)
+                await message.author.send('Le mot est : ' + word.upper() + ' !')
+                await message.channel.send('Le mot a été envoyé en DM!')
 
-        if message.content[:7] == '$adlose': #perd la partie
-            guild_id=message.content[8:]
-            word = await get_mot(guild_id)
-            await message.channel.send('Vous avez perdu! Le mot etait "' + word.upper() + '".')
-            await new_word(guild_id)
-            await message.channel.send('Nouveau mot (' + str(len(word)) + ' lettres) : \n' + game_status())
-        
-        if message.content[:8] == '$adreset': #remet le nombre d'essais a 6
-            guild_id=message.content[9:]
-            await resetTries(guild_id)
-            await message.channel.send('Nombre d\'essais remis a 6!')
+        elif cmd in ('$adwin', '$adlose'): #gagne / perd la partie
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                word = await get_mot(gid)
+                if cmd == '$adwin':
+                    await message.channel.send('Bravo, vous avez trouvé! Le mot etait bien "' + word.upper() + '" !')
+                else:
+                    await message.channel.send('Vous avez perdu! Le mot etait "' + word.upper() + '".')
+                await new_word(gid)
+                next_word = await get_mot(gid)
+                await message.channel.send('Nouveau mot (' + str(len(next_word)) + ' lettres) : \n' + await game_status(gid))
 
-        if message.content[:11] == '$adviewtries': #montre le nombre d'essais
-            guild_id=message.content[12:]
-            tries = await get_tries(guild_id)
-            await message.channel.send('Nombre d\'essais restants: ' + str(6-await get_tries(guild_id)))
+        elif cmd == '$adreset': #remet le nombre d'essais a 6
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                await resetTries(gid)
+                await message.channel.send('Nombre d\'essais remis a 6!')
 
-        if message.content[:14]=='$adviewguessed': #montre les lettres essayees
-            guild_id=message.content[15:]
-            guessed_letters = await get_guessed_letters(guild_id)
-            await message.channel.send('Lettres essayees : ' + str(guessed_letters))
-        
-        if message.content[:14] == '$adresetguessed': #retire les lettres essayees
-            guild_id=message.content[15:]
-            await reset_guessed_letters(guild_id)
-            await message.channel.send('Lettres essayees remises a 0!')
-            
-        if message.content[:10] == '$adletters': #montre les lettres correctes
-            guild_id=message.content[11:]
-            message.channel.send (await get_correct_letters(guild_id))
+        elif cmd == '$adviewtries': #montre le nombre d'essais
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                await message.channel.send('Nombre d\'essais restants: ' + str(6 - (await get_tries(gid) or 0)))
 
-        if message.content[:13] == '$adresetletters':
-            guild_id=message.content[14:]
-            await reset_correct_letters(guild_id)
-            message.channel.send (await get_correct_letters(guild_id))
+        elif cmd == '$adviewguessed': #montre les lettres essayees
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                await message.channel.send('Lettres essayees : ' + (await get_guessed_letters(gid) or "(aucune)"))
 
-        if message.content == '$adgetusers':
-            await message.channel.send(await get_users(bot))
+        elif cmd == '$adresetguessed': #retire les lettres essayees
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                await reset_guessed_letters(gid)
+                await message.channel.send('Lettres essayees remises a 0!')
 
-        if message.content == '$adgetservers':
-            await message.channel.send(await get_servers(bot))
+        elif cmd == '$adletters': #montre les lettres correctes (le mot à trouver)
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                await message.channel.send('Lettres correctes : ' + (await get_correct_letters(gid) or "(aucune)"))
 
-        if message.content[:12] == '$adblacklist': #ajoute un user a la blacklist
-            user_id = int(message.content[13:])
-            blacklisted_users.add(user_id)
-            c.execute("INSERT OR IGNORE INTO blacklist (user_id) VALUES (?)", (user_id,))
-            conn.commit()
-            await message.channel.send(f"Utilisateur {user_id} ajouté à la blacklist.")
+        elif cmd == '$adresetletters':
+            # correct_letters contient le mot à trouver : le vider cassait la partie.
+            # On le remet donc en accord avec le mot en cours (réparation).
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                word = await get_mot(gid)
+                c.execute("UPDATE servers SET correct_letters=? WHERE server_id=?", (word, gid))
+                conn.commit()
+                await message.channel.send('Lettres correctes remises sur le mot en cours.')
 
-        if message.content[:14] == '$adunblacklist': #retire un user de la blacklist
-            user_id = int(message.content[15:])
-            blacklisted_users.discard(user_id)
-            c.execute("DELETE FROM blacklist WHERE user_id=?", (user_id,))
-            conn.commit()
-            await message.channel.send(f"Utilisateur {user_id} retiré de la blacklist.")
+        elif cmd == '$adgetusers':
+            users = await get_users(bot)
+            await send_long(message.channel, f"{len(users)} utilisateurs :\n" + "\n".join(f"{uid} {nom}" for uid, nom in users))
 
-        if message.content[:11] == '$advolaille': #active/desactive le mode volaille sur un serveur
-            guild_id = int(message.content[12:])
-            current = c.execute("SELECT volaille FROM servers WHERE server_id=?", (guild_id,)).fetchone()
-            new_val = 0 if (current and current[0]) else 1
-            c.execute("UPDATE servers SET volaille=? WHERE server_id=?", (new_val, guild_id))
-            conn.commit()
-            await message.channel.send(f"Mode volaille {'activé' if new_val else 'désactivé'} sur le serveur {guild_id}!")
+        elif cmd == '$adgetservers':
+            servers = await get_servers(bot)
+            await send_long(message.channel, f"{len(servers)} serveurs :\n" + "\n".join(f"{gid} {nom}" for gid, nom in servers))
 
-        if message.content == '$adhelp': #envoie en DM les commandes admins
-            await message.author.send(':spy: Commandes secretes :spy:: \n\n$adcountusers : compte le nombre d\'users\n$adcountservers : compte le nombre de serveurs\n$adstats : affiche le nombre de serveurs et d\'utilisateurs\n $adaddwins : Ajoute une victoire a un utilisateur \n $admot : Montre le mot \n $adwin : Gagne la partie \n $adlose : Perd la partie \n $adreset : Remet le nombre d\'essais a 6 \n $adviewtries : Montre le nombre d\'essais \n $adviewguessed : Montre les lettres essayees \n $adresetguessed : Retire les lettres essayees \n $adletters : Montre les lettres correctes \n $adresetletters : Retire les lettres correctes \n $adgetusers : Montre la liste des utilisateurs \n $adgetservers : Montre la liste des serveurs \n $adhelp : Envoie en DM les commandes admins')
+        elif cmd == '$adblacklist': #ajoute un user a la blacklist
+            user_id = arg_id()
+            if user_id is None:
+                await usage("$adblacklist <id utilisateur>")
+            else:
+                blacklisted_users.add(user_id)
+                c.execute("INSERT OR IGNORE INTO blacklist (user_id) VALUES (?)", (user_id,))
+                conn.commit()
+                await message.channel.send(f"Utilisateur {user_id} ajouté à la blacklist.")
+
+        elif cmd == '$adunblacklist': #retire un user de la blacklist
+            user_id = arg_id()
+            if user_id is None:
+                await usage("$adunblacklist <id utilisateur>")
+            else:
+                blacklisted_users.discard(user_id)
+                c.execute("DELETE FROM blacklist WHERE user_id=?", (user_id,))
+                conn.commit()
+                await message.channel.send(f"Utilisateur {user_id} retiré de la blacklist.")
+
+        elif cmd == '$advolaille': #active/desactive le mode volaille sur un serveur
+            gid = await serveur_vise(cmd)
+            if gid is not None:
+                await ensure_server(gid)
+                current = c.execute("SELECT volaille FROM servers WHERE server_id=?", (gid,)).fetchone()
+                new_val = 0 if (current and current[0]) else 1
+                c.execute("UPDATE servers SET volaille=? WHERE server_id=?", (new_val, gid))
+                conn.commit()
+                await message.channel.send(f"Mode volaille {'activé' if new_val else 'désactivé'} sur le serveur {gid}!")
+
+        elif cmd == '$adjoinserver': #renvoie le lien du serveur avec l'id specifié
+            cible = bot.get_guild(arg_id()) if arg_id() is not None else None
+            if cible is None:
+                await usage("$adjoinserver <id du serveur> (serveur où Botus est présent)")
+            else:
+                # premier salon où le bot a le droit de créer une invitation
+                salon = next((ch for ch in cible.text_channels if ch.permissions_for(cible.me).create_instant_invite), None)
+                invite = None
+                if salon is not None:
+                    try:
+                        invite = await salon.create_invite(max_age=300, reason="Demandé par un dev de Botus")
+                    except discord.HTTPException:
+                        pass
+                if invite is None:
+                    await message.channel.send(f"Impossible de créer une invitation pour {cible.name} : permission manquante.")
+                else:
+                    await message.channel.send(f"Lien d'invitation pour le serveur {cible.name} (5 min) : {invite.url}")
+
+        elif cmd == '$adhelp': #envoie en DM les commandes admins
+            await message.author.send(ADHELP)
             await message.channel.send('Commandes admins secrètes envoyé en mp :ok_hand: :spy:')
-        
-        if message.content == '$adjoinserver': #renvoie le lien du serveur avec l'id specifié
-            guild_id = message.content[15:]
-            guild = bot.get_guild(int(guild_id))
-            invite = await guild.text_channels[0].create_invite(max_age = 300)
-            await message.channel.send(f"Lien d'invitation pour le serveur {guild.name} : {invite.url}")
 
     #verifie que le channel est bien botus
-    if message.channel.id == await get_channel_id(message.guild.id):
+    if message.guild is not None and message.channel.id == await get_channel_id(message.guild.id):
         norm_content = normalize(message.content)
         if norm_content in dico_fr or norm_content in mots_fr or norm_content in mots_volaille:
 

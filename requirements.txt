@@ -1,6 +1,6 @@
 #REQUIREMENTS FOR THE BOT TO WORK :
 
-discord
+discord.py>=2.4
 requests
 
 

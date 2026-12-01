@@ -21,18 +21,21 @@ Commandes admins :
 - `set` : defini le channel dans lequels le bot sera utilisable
 - `create` : crée un channel "botus"
 - `quoifeur (on/off)` : active/desactive les reponses automatiques du bot quand quelqu'un dit "quoi" ou d'autres mots :)
+- `longueur <0-20>` : force la longueur des prochains mots (0 = aléatoire)
+- `setmot <mot>` : impose le mot à deviner (la partie ne compte pas dans le classement)
 
 Commandes utilisateurs :
 - `invite` : Envoie le lien d'invitation du bot
 - `ping` : Pong (affiche la latence)!
 - `bobo` : Botus !
-- `start` : Commence une nouvelle partie
+- `start [nb_lettres]` : Commence une nouvelle partie (nombre de lettres optionnel, entre 2 et 20)
 - `fin` : Termine la partie en cours
 - `mot` : Envoie le mot (Toujours caché)
 - `stats` : Montre le nombre de victoires
-- `classement` : Montre le classement des victoires
+- `classement` : Montre le classement du serveur
+- `global` : Montre le classement tous serveurs confondus
 - `suggest` : Pour suggerer une modification ou un mot
-- `bug` : Report un bug
+- `bug <message> [capture]` : Signale un bug : ouvre un ticket avec les développeurs sur le serveur support (si vous n'y êtes pas, la discussion se fait en message privé avec le bot)
 - `support` : Envoie le lien vers le serveur support
 - `help` : Affiche la liste des commandes disponibles
 
