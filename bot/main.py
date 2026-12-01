@@ -1,6 +1,8 @@
 # Il faut que je reorganise ce script (un jour)
 
 import asyncio
+import io
+from zoneinfo import ZoneInfo
 import random
 import traceback
 import sqlite3
@@ -390,6 +392,17 @@ async def send_long(channel, text):
 
 TOP = 10  # lignes affichées par classement
 
+# Réponse quand une commande de jeu est lancée hors du salon de jeu
+async def salon_incorrect(guild_id):
+    channel_id = await get_channel_id(guild_id)
+    if bot.get_channel(channel_id) is None:
+        # Salon supprimé, ou que Botus ne peut plus voir (rôles du serveur
+        # modifiés) : il ne reçoit plus les propositions. Avant : « le channel
+        # defini est #inconnu », et le bot semblait ne plus répondre du tout.
+        return ("Je n'ai plus accès au salon de jeu (supprimé, ou je ne peux plus le voir) : "
+                "un admin doit me donner accès à ce salon, ou en choisir un autre avec `/set`.")
+    return f"Channel incorrect!, le channel defini est <#{channel_id}>"
+
 ADHELP = """:spy: Commandes secretes :spy: (<id> = id du serveur, par défaut le serveur courant)
 
 **Stats** : $adstats, $adcountusers, $adcountservers, $adcountgames, $advotes, $adgetusers, $adgetservers
@@ -478,7 +491,7 @@ async def start(ctx, nb_lettres: int | None = None):
         await new_word(ctx.guild.id, override_length=nb_lettres)
         await ctx.response.send_message('Nouveau mot ' + await game_status(ctx.guild.id))
     else:
-        await ctx.response.send_message(f"Channel incorrect!, le channel defini est <#{await get_channel_id(ctx.guild.id)}>", ephemeral=True)
+        await ctx.response.send_message(await salon_incorrect(ctx.guild.id), ephemeral=True)
 
 @bot.tree.command(name='fin', description='Termine une partie')
 @app_commands.guild_only()
@@ -491,7 +504,7 @@ async def fin(ctx):
         new_mot = str(await get_mot(ctx.guild.id))
         await ctx.response.send_message('Le mot etait "' + mot + '".\nNouveau mot (' + str(len(new_mot)) + ' lettres) : \n' + await game_status(ctx.guild.id))
     else:
-        await ctx.response.send_message(f"Channel incorrect!, le channel defini est <#{await get_channel_id(ctx.guild.id)}>", ephemeral=True)
+        await ctx.response.send_message(await salon_incorrect(ctx.guild.id), ephemeral=True)
 
 @bot.tree.command(name='quoifeur', description='Active/Désactive le quoifeur')
 @app_commands.checks.has_permissions(administrator=True)
@@ -595,13 +608,15 @@ async def lien_serveur(ctx):
 # (celui du salon BUG_CHANNEL). Si la personne est membre du serveur support, elle
 # est ajoutée au salon. Sinon, le bot relaie : MP de la personne -> salon, messages
 # des devs dans le salon -> MP (texte et pièces jointes). Un message qui commence
-# par // reste entre devs. « $fermer [raison] » dans le salon ferme le ticket.
+# par // reste entre devs. « $fermer [raison] » dans le salon ferme le ticket :
+# l'échange est recopié dans le salon des bugs, puis le salon est supprimé.
 
 BUG_CHANNEL = 1090643512220983346
 DEV_ROLE = 1090635527058898944
 SUPPORT_INVITE = "https://discord.gg/4M6596sjZa"
 CATEGORIE_TICKETS = 1090643278732468245  # catégorie support
 CATEGORIE_SECOURS = "Tickets"  # créée si la catégorie support est introuvable
+PARIS = ZoneInfo("Europe/Paris")
 TAILLE_MAX = 10 * 1024 * 1024  # au-delà, la pièce jointe est transmise en lien
 
 def ticket_ouvert_de(user_id):
@@ -729,22 +744,51 @@ async def bug(ctx, message: str, capture: discord.Attachment | None = None):
             return
     await ctx.followup.send("Le bug a été signalé, merci! Les développeurs vont te répondre en message privé : tu peux leur écrire directement là-bas.", ephemeral=True)
 
+async def archiver_ticket(salon, user_id, par, raison):
+    """Recopie tout l'échange du ticket dans le salon des bugs : un fichier texte,
+    puis les pièces jointes (republiées, car leurs liens meurent avec le salon)."""
+    lignes, pieces = [], []
+    async for m in salon.history(limit=None, oldest_first=True):
+        heure = m.created_at.astimezone(PARIS).strftime("%d/%m/%Y %H:%M")
+        texte = m.content
+        for a in m.attachments:
+            texte += f"\n    [pièce jointe : {a.filename}]"
+            pieces.append(a)
+        lignes.append(f"[{heure}] {m.author.display_name} : {texte}")
+    entete = f"Ticket {salon.name} (personne : {user_id}), fermé par {par.display_name}" + (f" — raison : {raison}" if raison else "")
+    fichier = discord.File(io.BytesIO((entete + "\n\n" + "\n".join(lignes) + "\n").encode("utf-8")), filename=f"{salon.name}.txt")
+    bug_channel = bot.get_channel(BUG_CHANNEL)
+    await bug_channel.send(
+        f"🔒 Ticket **{salon.name}** de <@{user_id}> fermé par {par.mention}" + (f"\nRaison : {raison}" if raison else "")
+        + f"\n{len(lignes)} message(s), {len(pieces)} pièce(s) jointe(s).",
+        file=fichier,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    files, liens = await pieces_jointes(pieces)
+    for i in range(0, len(files), 10):  # 10 fichiers max par message
+        await bug_channel.send(files=files[i:i + 10])
+    if liens:
+        await send_long(bug_channel, "Pièces jointes trop grosses (liens) :\n" + "\n".join(liens))
+
 async def fermer_ticket(salon, user_id, par, raison):
+    # D'abord l'archive : si elle échoue, on ne supprime rien.
+    try:
+        await archiver_ticket(salon, user_id, par, raison)
+    except Exception as e:
+        traceback.print_exception(e)
+        await salon.send(f"⚠️ Impossible de recopier l'historique dans le salon des bugs ({e}) : ticket laissé ouvert.")
+        return
     c.execute("UPDATE tickets SET ouvert=0 WHERE channel_id=?", (salon.id,))
     conn.commit()
     try:
         user = bot.get_user(user_id) or await bot.fetch_user(user_id)
         await user.send(f"✅ Ton ticket Botus a été fermé par {par.display_name}." + (f"\nRaison : {raison}" if raison else "") + "\nSi le problème revient, refais `/bug`.")
-        prevenu = ""
     except discord.HTTPException:
-        prevenu = " (MP impossible)"
-    await salon.send(f"🔒 Ticket fermé par {par.mention}{prevenu}. L'historique reste ici.")
-    # On garde le salon (historique) mais la personne n'y a plus accès
-    for cible in list(salon.overwrites):
-        if getattr(cible, "id", None) == user_id:
-            await salon.set_permissions(cible, overwrite=None)
-    if not salon.name.startswith("fermé-"):
-        await salon.edit(name=f"fermé-{salon.name}"[:100])
+        pass
+    try:
+        await salon.delete(reason=f"Ticket fermé par {par.display_name}")
+    except discord.HTTPException as e:
+        await salon.send(f"⚠️ Ticket fermé et archivé, mais salon non supprimé : {e}")
 
 async def gerer_ticket(message):
     """Relais et commandes des tickets. Renvoie True si le message est traité."""
@@ -808,7 +852,7 @@ async def mot(ctx):
         status = await game_status(ctx.guild.id)
         await ctx.response.send_message(status)
     else:
-        await ctx.response.send_message("Channel incorrect!", ephemeral=True)
+        await ctx.response.send_message(await salon_incorrect(ctx.guild.id), ephemeral=True)
 
 @bot.tree.command(name='bobo', description='Botus!')
 async def bobo(ctx):
@@ -827,7 +871,7 @@ async def stats(ctx):
             loses = await get_loses(ctx.user.id) or 0
             await ctx.response.send_message(f'Vous avez **{wins}** victoire{"s" if wins > 1 else ""} et **{loses}** défaite{"s" if loses > 1 else ""}.')
     else:
-        await ctx.response.send_message("Channel incorrect!", ephemeral=True)
+        await ctx.response.send_message(await salon_incorrect(ctx.guild.id), ephemeral=True)
 
 @bot.tree.command(name='classement', description='Affiche le classement du serveur')
 @app_commands.guild_only()
@@ -839,7 +883,7 @@ async def classement(ctx):
         header = f'**CLASSEMENT DU SERVEUR** — {server_wins} victoire{"s" if server_wins > 1 else ""} au total\n\n'
         await ctx.response.send_message(header + await get_server_leaderboard(ctx.guild.id, bot))
     else:
-        await ctx.response.send_message("Channel incorrect!", ephemeral=True)
+        await ctx.response.send_message(await salon_incorrect(ctx.guild.id), ephemeral=True)
 
 @bot.tree.command(name='global', description='Affiche le classement global tous serveurs confondus')
 @app_commands.guild_only()
@@ -866,7 +910,7 @@ async def global_classement(ctx):
         msg += f"**Top joueurs :**\n{players_section}"
         await ctx.response.send_message(msg)
     else:
-        await ctx.response.send_message("Channel incorrect!", ephemeral=True)
+        await ctx.response.send_message(await salon_incorrect(ctx.guild.id), ephemeral=True)
 
 @bot.tree.command(name='support', description='Envoie le lien du serveur support')
 async def support(ctx):
