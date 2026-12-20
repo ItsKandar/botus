@@ -108,6 +108,13 @@ def create_db():
         cree TEXT DEFAULT CURRENT_TIMESTAMP
     )""")
 
+    # Derniers mots tirés par serveur, pour ne pas les retirer trop tôt (voir new_word)
+    c.execute("""CREATE TABLE IF NOT EXISTS mots_joues (
+        server_id INTEGER,
+        mot TEXT
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS mots_joues_server ON mots_joues (server_id)")
+
     conn.commit()
 
 ###### FIN DB #######
@@ -423,15 +430,39 @@ if DEVMODE:
 else:
     TOKEN=RE_TOKEN
 
+# Anti-répétition : un mot tiré sur un serveur n'y ressort pas avant
+# HISTORIQUE autres tirages, ou avant que la moitié des mots possibles
+# (à cette longueur) soit passée si la liste est plus petite.
+HISTORIQUE = 1000
+HISTORIQUE_GARDE = 2000  # lignes gardées par serveur dans mots_joues
+
+_listes_normalisees = {}
+
+def tirer_mot(guild_id, word_list, length=0):
+    if id(word_list) not in _listes_normalisees:
+        _listes_normalisees[id(word_list)] = sorted({normalize(w) for w in word_list})
+    tous = _listes_normalisees[id(word_list)]
+    pool = [w for w in tous if len(w) == length] if length > 0 else tous
+    pool = pool or tous
+    pool_set = {*pool}  # (set() est masqué par la commande /set)
+    c.execute("SELECT mot FROM mots_joues WHERE server_id=? ORDER BY rowid DESC LIMIT ?",
+              (guild_id, HISTORIQUE_GARDE))
+    recents = [r[0] for r in c.fetchall() if r[0] in pool_set]
+    recents = {*recents[:min(HISTORIQUE, len(pool) // 2)]}
+    candidats = [w for w in pool if w not in recents] or pool
+    word = random.choice(candidats)
+    c.execute("INSERT INTO mots_joues (server_id, mot) VALUES (?, ?)", (guild_id, word))
+    c.execute("""DELETE FROM mots_joues WHERE server_id=? AND rowid NOT IN (
+                 SELECT rowid FROM mots_joues WHERE server_id=? ORDER BY rowid DESC LIMIT ?)""",
+              (guild_id, guild_id, HISTORIQUE_GARDE))
+    conn.commit()
+    return word
+
 async def new_word(guild_id, override_length=None):
     volaille = await get_volaille(guild_id)
     length = override_length if override_length is not None else await get_word_length(guild_id)
     word_list = mots_volaille if volaille else mots_fr
-    if length > 0:
-        filtered = [w for w in word_list if len(normalize(w)) == length]
-        word = normalize(random.choice(filtered if filtered else word_list))
-    else:
-        word = normalize(random.choice(word_list))
+    word = tirer_mot(guild_id, word_list, length)
     await reset_correct_letters(guild_id)
     await reset_guessed_letters(guild_id)
     await resetTries(guild_id)
